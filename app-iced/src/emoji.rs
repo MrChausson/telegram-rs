@@ -49,6 +49,12 @@ pub const SETS: &[(&str, &str)] = &[
 /// the text engine's fallback chain resolves emoji codepoints to the ugly
 /// monochrome outlines of the default sans-serif font (DejaVu).
 pub fn emoji_ranges(s: &str) -> Vec<std::ops::Range<usize>> {
+    // Most labels are plain text: reject them without allocating an indexed
+    // copy of every character. Keycap sequences start with ASCII digits but
+    // always contain U+20E3, so the substring check preserves that case.
+    if !s.contains('\u{20E3}') && !s.chars().any(is_emoji_char) {
+        return Vec::new();
+    }
     let chars: Vec<(usize, char)> = s.char_indices().collect();
     let mut ranges = Vec::new();
     let mut i = 0;

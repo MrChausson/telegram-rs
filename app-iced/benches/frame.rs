@@ -47,6 +47,8 @@ fn demo_state(n: usize) -> State {
             photo: if i % 5 == 0 { Some((640, 480)) } else { None },
             photo_path: if i % 5 == 0 { photo.clone() } else { None },
             read: i % 2 == 0,
+            // Exercise cached reply resolution in the scrolling benchmarks.
+            reply_to: (i > 0 && i % 5 == 1).then_some(i as i32 - 1),
             ..MsgRow::text(
                 i as i32,
                 if i % 5 == 0 {

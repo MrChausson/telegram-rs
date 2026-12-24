@@ -291,6 +291,9 @@ pub(crate) struct MsgLayoutCache {
     pub(crate) tops: Vec<f32>,
     /// Total content height.
     pub(crate) total: f32,
+    /// Reply previews keyed by message id, resolved once per layout rebuild
+    /// instead of scanning the whole history for every visible reply.
+    pub(crate) reply_previews: HashMap<i32, String>,
 }
 
 /// Application state.
@@ -769,9 +772,9 @@ impl State {
         self
     }
 
-    /// Marks the message-list layout cache as stale. Called on any mutation
-    /// that changes row heights/offsets (`messages` content or the context
-    /// menu); the view rebuilds the metrics lazily on the next frame.
+    /// Marks the message-list layout cache as stale after a mutation that
+    /// changes row heights, offsets, or reply previews. The view rebuilds the
+    /// metrics lazily on the next frame.
     pub fn invalidate_layout(&mut self) {
         self.layout_epoch = self.layout_epoch.wrapping_add(1);
     }
@@ -1011,6 +1014,9 @@ impl State {
                     };
                     Self::merge_new_message(&mut self.topic_all_messages, row);
                     let stored = self.topic_all_messages.iter().find(|m| m.id == id).cloned();
+                    let needs_sticker = stored.as_ref().is_some_and(|m| {
+                        m.id > 0 && m.sticker.is_some() && m.sticker_path.is_none()
+                    });
                     let in_view = self.topic_selected.is_none_or(|root| {
                         stored
                             .as_ref()
@@ -1021,19 +1027,13 @@ impl State {
                             Self::merge_new_message(&mut self.messages, m);
                         }
                     }
-                    // Stickers stream their image separately: ask for any
-                    // sticker row still missing its file (new arrivals and
-                    // just-merged optimistic sends alike).
-                    let missing = self
-                        .topic_all_messages
-                        .iter()
-                        .filter(|m| m.id > 0 && m.sticker.is_some() && m.sticker_path.is_none())
-                        .map(|m| m.id)
-                        .collect::<Vec<_>>();
-                    for mid in missing {
+                    // Stickers stream their image separately. Only the newly
+                    // arrived row needs a request; rescanning the backlog used
+                    // to reissue downloads for every missing historical file.
+                    if needs_sticker {
                         let _ = self.req_tx.send(Request::DownloadSticker {
                             chat_id,
-                            msg_id: mid,
+                            msg_id: id,
                         });
                     }
                     self.scroll_to_bottom = true;
@@ -1160,7 +1160,6 @@ impl State {
                             break;
                         }
                     }
-                    self.invalidate_layout();
                 }
             }
             UiMessage::DocReady {
@@ -1179,7 +1178,6 @@ impl State {
                     if let Some(p) = path {
                         self.doc_downloaded(chat_id, msg_id, &p);
                     }
-                    self.invalidate_layout();
                 }
             }
             UiMessage::StickerPathReady {
@@ -1194,7 +1192,6 @@ impl State {
                             break;
                         }
                     }
-                    self.invalidate_layout();
                 }
             }
             UiMessage::StickerThumbReady { doc_id, path } => {
@@ -1582,7 +1579,6 @@ impl State {
             return;
         }
         self.context_menu = Some(ContextMenu { row });
-        self.invalidate_layout();
     }
 
     /// True when the context menu's target can be edited (own text messages).
@@ -1601,7 +1597,6 @@ impl State {
             return;
         }
         self.context_menu = None;
-        self.invalidate_layout();
     }
 
     /// Escape: closes the topmost overlay — sticker picker, kick
@@ -4969,6 +4964,13 @@ mod tests {
         assert_eq!(last.id, 0);
         assert_eq!(last.sticker.as_ref().map(|s| s.alt.as_str()), Some("⭐"));
 
+        // A historical missing file must not be downloaded again when this
+        // new echo arrives.
+        state.topic_all_messages.push(MsgRow {
+            id: 666,
+            sticker: Some(StickerMeta { alt: "🔥".into() }),
+            ..MsgRow::text(666, String::new(), 400, false)
+        });
         // The echo merges into the optimistic row and keeps the sticker.
         state.on_message(UiMessage::NewMessage {
             chat_id: 42,
@@ -5008,6 +5010,12 @@ mod tests {
                 })
             ),
             "expected DownloadSticker for the merged row, got {reqs:?}"
+        );
+        assert!(
+            !reqs
+                .iter()
+                .any(|r| matches!(r, Request::DownloadSticker { msg_id: 666, .. })),
+            "a new message must not reissue historical downloads: {reqs:?}"
         );
 
         // The image path lands on the right row.

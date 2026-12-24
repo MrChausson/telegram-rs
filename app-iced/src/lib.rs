@@ -43,6 +43,14 @@ fn rgb(c: (u8, u8, u8)) -> Color {
     Color::from_rgb8(c.0, c.1, c.2)
 }
 
+/// Process-launch A/B switch; avoid an environment lookup and allocation in
+/// both virtualized lists on every frame.
+fn virtualization_disabled() -> bool {
+    static DISABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("TG_NO_VIRT").is_some());
+    *DISABLED
+}
+
 /// True when a picked file looks like an image (compressed-photo send).
 pub fn looks_like_image(path: &str) -> bool {
     tg::client::is_image(std::path::Path::new(path))
@@ -988,7 +996,7 @@ static RENDERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// Bump + read the redraw counter (see [`RENDERED`]).
 pub fn rendered_since() -> u64 {
     use std::sync::atomic::Ordering;
-    RENDERED.swap(0, Ordering::SeqCst)
+    RENDERED.swap(0, Ordering::Relaxed)
 }
 
 /// Rolling frames-per-second measured from ACTUAL `view()` calls (== presents
@@ -1019,9 +1027,7 @@ pub fn rendered_per_second() -> f32 {
 
 fn view(state: &State) -> Element<'_> {
     use std::sync::atomic::Ordering;
-    RENDERED.fetch_add(1, Ordering::SeqCst);
-    // Entry into the redraw path: bump the display-fps rolling window.
-    let _ = rendered_per_second();
+    RENDERED.fetch_add(1, Ordering::Relaxed);
     // NOTE: the viewer is NOT a top-level view swap — on GL/NVIDIA, swapping
     // the whole window content for a full-screen image and back stalls
     // surface presentation (last frame stays on screen). It renders as an
@@ -2186,7 +2192,7 @@ fn row_menu_layer(state: &State) -> Element<'static> {
 /// redraw). `pub` for the `benches/` harness.
 pub fn dialog_list(state: &State, view_h: f32) -> Element<'_> {
     let n = state.dialogs.len();
-    let no_virt = std::env::var("TG_NO_VIRT").is_ok();
+    let no_virt = virtualization_disabled();
 
     let (start, end) = if no_virt || view_h <= 0.0 || n == 0 {
         (0usize, n)
@@ -3641,7 +3647,13 @@ fn reaction_chips<'a>(m: &'a MsgRow) -> Element<'a> {
 /// A message row: bubble (sent at right, received at left).
 /// `pane_w` is the conversation pane width used to size the bubble (received:
 /// 70% of the pane, sent: 60%, matching the winit client).
-fn message_row<'a>(idx: usize, m: &'a MsgRow, pane_w: f32, state: &'a State) -> Element<'a> {
+fn message_row<'a>(
+    idx: usize,
+    m: &'a MsgRow,
+    pane_w: f32,
+    reply_preview: Option<&str>,
+    state: &'a State,
+) -> Element<'a> {
     // Stickers render frameless (no bubble): centered image + timestamp.
     if m.sticker.is_some() {
         return sticker_message_row(idx, m);
@@ -3650,18 +3662,15 @@ fn message_row<'a>(idx: usize, m: &'a MsgRow, pane_w: f32, state: &'a State) -> 
     let bubble_w = if m.out { pane_w * 0.6 } else { pane_w * 0.7 };
 
     // Quoted header inside the bubble (reply target or forward origin).
-    let quote: Option<Element<'a>> = if let Some(reply_id) = m.reply_to {
-        let snippet = state
-            .messages
-            .iter()
-            .find(|r| r.id == reply_id)
-            .map(|r| crate::state::preview_text(&r.text, &r.photo, &r.doc, &r.sticker))
-            .unwrap_or_else(|| "Original message".to_string());
-        Some(quote_block("Reply", snippet))
+    let quote: Option<Element<'a>> = if m.reply_to.is_some() {
+        Some(quote_block(
+            "Reply",
+            reply_preview.unwrap_or("Original message"),
+        ))
     } else {
         m.forwarded_from
-            .as_ref()
-            .map(|from| quote_block("Forwarded", from.clone()))
+            .as_deref()
+            .map(|from| quote_block("Forwarded", from))
     };
 
     // Bubble content: media card (video / gif / audio / voice / file), photo
@@ -3917,7 +3926,7 @@ fn message_row<'a>(idx: usize, m: &'a MsgRow, pane_w: f32, state: &'a State) -> 
         String::new()
     };
     let meta: Element<'_> = if m.out {
-        let ts_text: Element<'_> = text(ts.clone())
+        let ts_text: Element<'_> = text(ts)
             .size(theme::font::TIMESTAMP)
             .color(rgb(theme::TEXT_SECONDARY()))
             .into();
@@ -4065,7 +4074,7 @@ fn sticker_message_row<'a>(idx: usize, m: &'a MsgRow) -> Element<'a> {
 
 /// The quoted block inside a bubble (reply preview / forward origin): an
 /// accent bar + two lines of small text.
-fn quote_block(label: &str, content: String) -> Element<'static> {
+fn quote_block(label: &str, content: &str) -> Element<'static> {
     row![
         container(iced::widget::Space::new())
             .width(3.0)
@@ -4083,7 +4092,7 @@ fn quote_block(label: &str, content: String) -> Element<'static> {
                 .size(theme::font::TIMESTAMP)
                 .color(rgb(theme::ACCENT())),
             container(
-                text(content)
+                text(content.to_string())
                     .size(theme::font::TIMESTAMP)
                     .color(rgb(theme::TEXT_SECONDARY()))
                     // single-line, clipped to the bubble instead of overflowing
@@ -4639,7 +4648,7 @@ pub fn messages_list(state: &State, pane_w: f32, view_h: f32) -> Element<'_> {
     // Undocumented perf-comparison switch: force the pre-virtualization,
     // build-every-row-per-frame behaviour (used by `tools/scroll-perf.sh` to
     // quantify how much virtualization buys).
-    let no_virt = std::env::var("TG_NO_VIRT").is_ok();
+    let no_virt = virtualization_disabled();
 
     if n == 0 {
         return scrollable(iced::widget::Space::new().height(view_h))
@@ -4726,7 +4735,11 @@ pub fn messages_list(state: &State, pane_w: f32, view_h: f32) -> Element<'_> {
                 iced::widget::Space::new().height(gap_between(prev_out.unwrap_or(m.out), m.out)),
             );
         }
-        cols = cols.push(message_row(i, m, pane_w, state));
+        let reply_preview = m
+            .reply_to
+            .and_then(|id| cache.reply_previews.get(&id))
+            .map(String::as_str);
+        cols = cols.push(message_row(i, m, pane_w, reply_preview, state));
         prev_out = Some(m.out);
     }
 
@@ -4855,6 +4868,20 @@ fn build_layout(state: &State, pane_w: f32, view_h: f32) -> crate::state::MsgLay
         .map(|m| est_row_height(m, pane_w))
         .collect();
 
+    let reply_ids: std::collections::HashSet<i32> =
+        state.messages.iter().filter_map(|m| m.reply_to).collect();
+    let reply_previews = state
+        .messages
+        .iter()
+        .filter(|m| reply_ids.contains(&m.id))
+        .map(|m| {
+            (
+                m.id,
+                crate::state::preview_text(&m.text, &m.photo, &m.doc, &m.sticker),
+            )
+        })
+        .collect();
+
     let mut tops = Vec::with_capacity(n);
     let mut y = view_h; // pin spacer keeps bubbles at the bottom when short.
     for (i, h) in heights.iter().enumerate() {
@@ -4873,6 +4900,7 @@ fn build_layout(state: &State, pane_w: f32, view_h: f32) -> crate::state::MsgLay
         heights,
         tops,
         total,
+        reply_previews,
     }
 }
 
@@ -5496,6 +5524,32 @@ mod tests {
         let el = std::hint::black_box(messages_list(&state, 820.0, 610.0));
         let _ = el;
         assert_eq!(state.messages.len(), 300);
+    }
+
+    #[test]
+    fn layout_cache_resolves_only_needed_reply_previews() {
+        let (req_tx, _req_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(req_tx);
+        state.messages = vec![
+            MsgRow::text(1, "original", 100, false),
+            MsgRow::text(2, "unrelated", 101, false),
+            MsgRow {
+                reply_to: Some(1),
+                ..MsgRow::text(3, "answer", 102, true)
+            },
+            MsgRow {
+                reply_to: Some(999),
+                ..MsgRow::text(4, "missing original", 103, false)
+            },
+        ];
+
+        let cache = build_layout(&state, 820.0, 610.0);
+        assert_eq!(
+            cache.reply_previews.get(&1).map(String::as_str),
+            Some("original")
+        );
+        assert!(!cache.reply_previews.contains_key(&2));
+        assert!(!cache.reply_previews.contains_key(&999));
     }
 
     #[test]
