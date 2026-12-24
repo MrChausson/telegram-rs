@@ -19,7 +19,3 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
-# core2 0.4.0 (required by glass_pumpkin/grammers-crypto) is yanked on
-# crates.io; we provide it from a local, non-yanked archive.
-[patch.crates-io]
-core2 = { path = "vendor/core2-0.4.0" }

@@ -15,8 +15,8 @@ path = "src/lib.rs"
 [dependencies]
 iced.workspace = true
 tg = { path = "../tg" }
-grammers-client = { git = "https://github.com/Lonami/grammers" }
-grammers-session = { git = "https://github.com/Lonami/grammers" }
+grammers-client = { git = "https://codeberg.org/Lonami/grammers", rev = "b2840bdc1db78047a874ea9dab8996b566097bc4" }
+grammers-session = { git = "https://codeberg.org/Lonami/grammers", rev = "b2840bdc1db78047a874ea9dab8996b566097bc4" }
 tokio = { version = "1", features = ["rt", "macros", "sync", "net", "time", "io-util", "fs"] }
 anyhow = "1"
 mimalloc.workspace = true
@@ -39,6 +39,8 @@ notify-rust = "4"
 ksni = { version = "0.3", default-features = false, features = ["tokio"] }
 # QR sign-in: dependency-free bool-matrix generator (rasterized in qr_png.rs).
 qrcodegen = "1"
+flate2 = "1"
+rlottie = { version = "0.5.4", default-features = false, features = ["vendor-telegram"] }
 
 # Perf regression harness: `cargo bench -p app-iced` builds the real view
 # headlessly (lib target) and measures build/layout/raster time vs message count.

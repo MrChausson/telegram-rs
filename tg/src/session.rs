@@ -51,21 +51,24 @@ impl FileSession {
 }
 
 impl Session for FileSession {
-    fn home_dc_id(&self) -> i32 {
-        self.data.lock().unwrap().home_dc
+    type Error = std::convert::Infallible;
+
+    fn home_dc_id(&self) -> Result<i32, Self::Error> {
+        Ok(self.data.lock().unwrap().home_dc)
     }
 
-    fn set_home_dc_id(&self, dc_id: i32) -> BoxFuture<'_, ()> {
+    fn set_home_dc_id(&self, dc_id: i32) -> BoxFuture<'_, Result<(), Self::Error>> {
         Box::pin(async move {
             self.data.lock().unwrap().home_dc = dc_id;
+            Ok(())
         })
     }
 
-    fn dc_option(&self, dc_id: i32) -> Option<DcOption> {
-        self.data.lock().unwrap().dc_options.get(&dc_id).cloned()
+    fn dc_option(&self, dc_id: i32) -> Result<Option<DcOption>, Self::Error> {
+        Ok(self.data.lock().unwrap().dc_options.get(&dc_id).cloned())
     }
 
-    fn set_dc_option(&self, dc_option: &DcOption) -> BoxFuture<'_, ()> {
+    fn set_dc_option(&self, dc_option: &DcOption) -> BoxFuture<'_, Result<(), Self::Error>> {
         let dc_option = dc_option.clone();
         Box::pin(async move {
             self.data
@@ -73,25 +76,26 @@ impl Session for FileSession {
                 .unwrap()
                 .dc_options
                 .insert(dc_option.id, dc_option);
+            Ok(())
         })
     }
 
-    fn peer(&self, peer: PeerId) -> BoxFuture<'_, Option<PeerInfo>> {
-        Box::pin(async move { self.data.lock().unwrap().peer_infos.get(&peer).cloned() })
+    fn peer(&self, peer: PeerId) -> BoxFuture<'_, Result<Option<PeerInfo>, Self::Error>> {
+        Box::pin(async move { Ok(self.data.lock().unwrap().peer_infos.get(&peer).cloned()) })
     }
 
-    fn cache_peer(&self, peer: &PeerInfo) -> BoxFuture<'_, ()> {
-        let peer = peer.clone();
+    fn cache_peer(&self, peer: PeerInfo) -> BoxFuture<'_, Result<(), Self::Error>> {
         Box::pin(async move {
             self.data.lock().unwrap().peer_infos.insert(peer.id(), peer);
+            Ok(())
         })
     }
 
-    fn updates_state(&self) -> BoxFuture<'_, UpdatesState> {
-        Box::pin(async move { self.data.lock().unwrap().updates_state.clone() })
+    fn updates_state(&self) -> BoxFuture<'_, Result<UpdatesState, Self::Error>> {
+        Box::pin(async move { Ok(self.data.lock().unwrap().updates_state.clone()) })
     }
 
-    fn set_update_state(&self, update: UpdateState) -> BoxFuture<'_, ()> {
+    fn set_update_state(&self, update: UpdateState) -> BoxFuture<'_, Result<(), Self::Error>> {
         Box::pin(async move {
             let mut data = self.data.lock().unwrap();
             match update {
@@ -113,6 +117,7 @@ impl Session for FileSession {
                         .push(grammers_session::types::ChannelState { id, pts });
                 }
             }
+            Ok(())
         })
     }
 }
@@ -190,7 +195,7 @@ mod tests {
         save(&s1, &path).unwrap();
 
         let s2 = load(&path).unwrap();
-        assert_eq!(s2.home_dc_id(), 2);
+        assert_eq!(s2.home_dc_id(), Ok(2));
 
         std::fs::remove_dir_all(&dir).ok();
     }

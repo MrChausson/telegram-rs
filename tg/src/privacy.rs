@@ -72,10 +72,8 @@ impl Telegram {
             .invoke(&account::GetPrivacy { key: key.tl() })
             .await
             .context("reading privacy setting")?;
-        let rules = match res {
-            enums::account::PrivacyRules::Rules(r) => r.rules,
-            _ => Vec::new(),
-        };
+        let enums::account::PrivacyRules::Rules(res) = res;
+        let rules = res.rules;
         Ok(PrivacyPreset::from_rules(&rules))
     }
 

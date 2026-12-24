@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::Semaphore;
 
-use grammers_client::client::{LoginToken, PasswordToken, SignInError, UpdatesConfiguration};
+use grammers_client::client::{LoginToken, PasswordToken, SignInError};
+use grammers_client::sender::UpdatesConfiguration;
 use grammers_client::tl;
 use grammers_client::update::Update;
 use grammers_session::types::PeerRef;
@@ -2464,16 +2465,17 @@ async fn refresh_dialogs(
     peers.clear();
     let rows: Vec<ChatRow> = dialogs
         .iter()
-        .map(|d| {
-            peers.insert(d.id.bot_api_dialog_id(), (d.title.clone(), d.peer_ref));
-            ChatRow {
-                id: d.id.bot_api_dialog_id(),
+        .filter_map(|d| {
+            let id = d.id.bot_api_dialog_id()?;
+            peers.insert(id, (d.title.clone(), d.peer_ref));
+            Some(ChatRow {
+                id,
                 title: d.title.clone(),
                 subtitle: d.last_message.clone().unwrap_or_default(),
                 date: d.last_date.unwrap_or(0),
                 unread: d.unread_count,
                 avatar_path: None,
-            }
+            })
         })
         .collect();
     let _ = ui_tx.send(UiMessage::Dialogs(rows));
@@ -2489,22 +2491,26 @@ async fn refresh_dialogs(
 /// (every avatar of the dialog list downloaded first).
 async fn serve(
     tg: Arc<Telegram>,
-    updates_rx: tokio::sync::mpsc::UnboundedReceiver<UpdatesLike>,
+    updates_rx: tokio::sync::mpsc::Receiver<UpdatesLike>,
     ui_tx: &mpsc::UnboundedSender<UiMessage>,
     req_rx: &mut mpsc::UnboundedReceiver<Request>,
     peers: &mut HashMap<i64, (String, PeerRef)>,
     notify_pref: &NotifyPref,
 ) {
-    let mut updates = tg
+    let mut updates = match tg
         .client()
         .stream_updates(
             updates_rx,
-            UpdatesConfiguration {
-                catch_up: true,
-                update_queue_limit: Some(100),
-            },
+            UpdatesConfiguration { catch_up: true },
         )
-        .await;
+        .await
+    {
+        Ok(updates) => updates,
+        Err(error) => {
+            eprintln!("failed to initialize updates: {error}");
+            return;
+        }
+    };
 
     let downloads = Arc::new(Downloads::new());
 
@@ -2641,7 +2647,9 @@ async fn serve(
                 // notification.
                 if let Update::NewMessage(ref msg) = update {
                     if let Some(peer) = msg.peer() {
-                        let cid = peer.id().bot_api_dialog_id();
+                        let Some(cid) = peer.id().bot_api_dialog_id() else {
+                            continue;
+                        };
                         if open_id != Some(cid) && notify_pref.enabled() {
                             let title = peers
                                 .get(&cid)
@@ -2670,7 +2678,9 @@ fn handle_update(
     match update {
         Update::NewMessage(msg) => {
             if let Some(peer) = msg.peer() {
-                let chat_id = peer.id().bot_api_dialog_id();
+                let Some(chat_id) = peer.id().bot_api_dialog_id() else {
+                    return;
+                };
                 let (photo, doc, sticker) =
                     media_to_row(tg::client::media_kind(msg.media().as_ref()));
                 let forwarded_from = msg.forward_header().as_ref().and_then(|h| {
@@ -2683,7 +2693,6 @@ fn handle_update(
                 let is_private = matches!(
                     msg.peer_id().kind(),
                     grammers_session::types::PeerKind::User
-                        | grammers_session::types::PeerKind::UserSelf
                 );
                 let sender_name = if is_private {
                     None
@@ -2693,7 +2702,7 @@ fn handle_update(
                 let sender_id = if is_private {
                     None
                 } else {
-                    msg.sender_id().map(|id| id.bot_api_dialog_id())
+                    msg.sender_id().and_then(|id| id.bot_api_dialog_id())
                 };
                 let _ = ui_tx.send(UiMessage::NewMessage {
                     chat_id,
@@ -2707,7 +2716,7 @@ fn handle_update(
                             block: c.block,
                         })
                         .collect(),
-                    date: msg.date().timestamp() as i32,
+                    date: msg.date().as_second() as i32,
                     out: msg.outgoing(),
                     photo,
                     doc,
@@ -2737,12 +2746,15 @@ fn handle_update(
         }
         Update::MessageEdited(msg) => {
             if let Some(peer) = msg.peer() {
+                let Some(chat_id) = peer.id().bot_api_dialog_id() else {
+                    return;
+                };
                 let _ = ui_tx.send(UiMessage::MessageEdited {
-                    chat_id: peer.id().bot_api_dialog_id(),
+                    chat_id,
                     id: msg.id(),
                     text: msg.text().to_string(),
                     code: vec![],
-                    date: msg.date().timestamp() as i32,
+                    date: msg.date().as_second() as i32,
                 });
             }
         }
@@ -2753,14 +2765,18 @@ fn handle_update(
         }
         Update::Raw(raw) => match &*raw {
             grammers_client::tl::enums::Update::ReadHistoryInbox(u) => {
-                let id = grammers_session::types::PeerId::from(u.peer.clone()).bot_api_dialog_id();
+                let Some(id) = grammers_session::types::PeerId::from(u.peer.clone()).bot_api_dialog_id() else {
+                    return;
+                };
                 let _ = ui_tx.send(UiMessage::UnreadCount {
                     chat_id: id,
                     count: u.still_unread_count.max(0),
                 });
             }
             grammers_client::tl::enums::Update::ReadHistoryOutbox(u) => {
-                let id = grammers_session::types::PeerId::from(u.peer.clone()).bot_api_dialog_id();
+                let Some(id) = grammers_session::types::PeerId::from(u.peer.clone()).bot_api_dialog_id() else {
+                    return;
+                };
                 let _ = ui_tx.send(UiMessage::ChatRead { id });
                 let _ = ui_tx.send(UiMessage::OutboxRead {
                     chat_id: id,
@@ -2768,35 +2784,57 @@ fn handle_update(
                 });
             }
             grammers_client::tl::enums::Update::UserTyping(u) => {
+                let Some(chat_id) = grammers_session::types::PeerId::user(u.user_id)
+                    .and_then(|id| id.bot_api_dialog_id())
+                else {
+                    return;
+                };
                 let _ = ui_tx.send(UiMessage::PeerTyping {
-                    chat_id: grammers_session::types::PeerId::user(u.user_id).bot_api_dialog_id(),
+                    chat_id,
                     typing: !action_is_cancel(&u.action),
                 });
             }
             grammers_client::tl::enums::Update::ChatUserTyping(u) => {
+                let Some(chat_id) = grammers_session::types::PeerId::chat(u.chat_id)
+                    .and_then(|id| id.bot_api_dialog_id())
+                else {
+                    return;
+                };
                 let _ = ui_tx.send(UiMessage::PeerTyping {
-                    chat_id: grammers_session::types::PeerId::chat(u.chat_id).bot_api_dialog_id(),
+                    chat_id,
                     typing: !action_is_cancel(&u.action),
                 });
             }
             grammers_client::tl::enums::Update::ChannelUserTyping(u) => {
+                let Some(chat_id) = grammers_session::types::PeerId::channel(u.channel_id)
+                    .and_then(|id| id.bot_api_dialog_id())
+                else {
+                    return;
+                };
                 let _ = ui_tx.send(UiMessage::PeerTyping {
-                    chat_id: grammers_session::types::PeerId::channel(u.channel_id)
-                        .bot_api_dialog_id(),
+                    chat_id,
                     typing: !action_is_cancel(&u.action),
                 });
             }
             grammers_client::tl::enums::Update::PinnedMessages(u) => {
+                let Some(chat_id) = grammers_session::types::PeerId::from(u.peer.clone())
+                    .bot_api_dialog_id()
+                else {
+                    return;
+                };
                 let _ = ui_tx.send(UiMessage::PinnedMessage {
-                    chat_id: grammers_session::types::PeerId::from(u.peer.clone())
-                        .bot_api_dialog_id(),
+                    chat_id,
                     msg_id: u.messages.last().copied(),
                 });
             }
             grammers_client::tl::enums::Update::PinnedChannelMessages(u) => {
+                let Some(chat_id) = grammers_session::types::PeerId::channel(u.channel_id)
+                    .and_then(|id| id.bot_api_dialog_id())
+                else {
+                    return;
+                };
                 let _ = ui_tx.send(UiMessage::PinnedMessage {
-                    chat_id: grammers_session::types::PeerId::channel(u.channel_id)
-                        .bot_api_dialog_id(),
+                    chat_id,
                     msg_id: u.messages.last().copied(),
                 });
             }
@@ -2820,9 +2858,13 @@ fn handle_update(
                         chips
                     }
                 };
+                let Some(chat_id) = grammers_session::types::PeerId::from(u.peer.clone())
+                    .bot_api_dialog_id()
+                else {
+                    return;
+                };
                 let _ = ui_tx.send(UiMessage::MessageReactions {
-                    chat_id: grammers_session::types::PeerId::from(u.peer.clone())
-                        .bot_api_dialog_id(),
+                    chat_id,
                     msg_id: u.msg_id,
                     reactions,
                 });
@@ -2854,7 +2896,7 @@ fn forward_name(
     let chat_id = h
         .from_id
         .as_ref()
-        .map(|peer| grammers_session::types::PeerId::from(peer.clone()).bot_api_dialog_id())?;
+        .and_then(|peer| grammers_session::types::PeerId::from(peer.clone()).bot_api_dialog_id())?;
     peers.get(&chat_id).map(|(title, _)| title.clone())
 }
 

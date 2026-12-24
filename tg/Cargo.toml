@@ -5,13 +5,16 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-grammers-client = { git = "https://github.com/Lonami/grammers" }
-grammers-mtsender = { git = "https://github.com/Lonami/grammers" }
-grammers-session = { git = "https://github.com/Lonami/grammers", features = ["serde"] }
-grammers-tl-types = { git = "https://github.com/Lonami/grammers" }
+grammers-client = { git = "https://codeberg.org/Lonami/grammers", rev = "b2840bdc1db78047a874ea9dab8996b566097bc4" }
+grammers-mtsender = { git = "https://codeberg.org/Lonami/grammers", rev = "b2840bdc1db78047a874ea9dab8996b566097bc4" }
+grammers-session = { git = "https://codeberg.org/Lonami/grammers", rev = "b2840bdc1db78047a874ea9dab8996b566097bc4", features = ["serde"] }
+grammers-tl-types = { git = "https://codeberg.org/Lonami/grammers", rev = "b2840bdc1db78047a874ea9dab8996b566097bc4" }
 tokio = { version = "1", features = ["rt", "macros", "sync", "net", "time", "io-util", "fs"] }
 anyhow = "1"
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 bincode = "1"
 futures-core = { version = "0.3", default-features = false }
+chacha20poly1305 = { version = "0.11", features = ["rand_core"] }
+keyring = "4"
+zeroize = "1"

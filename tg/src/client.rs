@@ -22,7 +22,7 @@ use crate::session::FileSession;
 pub struct Telegram {
     session: Arc<FileSession>,
     client: Client,
-    updates: tokio::sync::mpsc::UnboundedReceiver<UpdatesLike>,
+    updates: tokio::sync::mpsc::Receiver<UpdatesLike>,
     runner: tokio::task::JoinHandle<()>,
 }
 
@@ -54,8 +54,8 @@ impl Telegram {
 
     /// Takes the raw updates stream (consumed once, to feed
     /// `client.stream_updates`).
-    pub fn take_updates(&mut self) -> tokio::sync::mpsc::UnboundedReceiver<UpdatesLike> {
-        let empty = tokio::sync::mpsc::unbounded_channel::<UpdatesLike>().1;
+    pub fn take_updates(&mut self) -> tokio::sync::mpsc::Receiver<UpdatesLike> {
+        let empty = tokio::sync::mpsc::channel::<UpdatesLike>(1).1;
         std::mem::replace(&mut self.updates, empty)
     }
 
@@ -68,13 +68,14 @@ impl Telegram {
             let title = dialog.peer().name().unwrap_or("Unknown").to_string();
             let unread_count = match &dialog.raw {
                 grammers_client::tl::enums::Dialog::Dialog(d) => d.unread_count,
-                grammers_client::tl::enums::Dialog::Folder(_) => 0,
+                grammers_client::tl::enums::Dialog::Folder(_)
+                | grammers_client::tl::enums::Dialog::Community(_) => 0,
             };
             let peer_ref = dialog.peer_ref();
             let last_date = dialog
                 .last_message
                 .as_ref()
-                .map(|m| m.date().timestamp() as i32);
+                .map(|m| m.date().as_second() as i32);
             let last_message = dialog.last_message.map(|m| m.text().to_string());
             out.push(ChatInfo {
                 id,
@@ -192,7 +193,7 @@ impl Telegram {
                 continue;
             };
             out.push(GlobalHit {
-                peer_id: peer.id().bot_api_dialog_id(),
+                peer_id: peer.id().bot_api_dialog_id().context("invalid peer ID")?,
                 msg: message_info(&msg),
             });
         }
@@ -520,18 +521,21 @@ impl Telegram {
         let Some(Some(msg)) = msgs.into_iter().next() else {
             return Ok(None);
         };
-        let Some(Media::Document(doc)) = msg.media().clone() else {
-            return Ok(None);
+        let media = msg.media();
+        let doc = match media.as_ref() {
+            Some(Media::Sticker(sticker)) => &sticker.document,
+            Some(Media::Document(doc)) => doc,
+            _ => return Ok(None),
         };
         // Only cache actual stickers here (keeps the sticker cache clean when
         // a caller races with a re-classified document).
         if !matches!(
-            media_kind_of_document(&doc),
+            media_kind_of_document(doc),
             Some(MediaKind::Sticker { .. })
         ) {
             return Ok(None);
         }
-        let mut it = self.client.iter_download(&doc);
+        let mut it = self.client.iter_download(doc);
         let mut bytes = Vec::new();
         while let Some(chunk) = it.next().await? {
             bytes.extend_from_slice(&chunk);
@@ -756,12 +760,12 @@ impl Telegram {
         let input_users: Vec<tl::enums::InputUser> = users
             .iter()
             .map(|p| {
-                tl::enums::InputUser::User(tl::types::InputUser {
-                    user_id: p.id.bare_id(),
+                Ok(tl::enums::InputUser::User(tl::types::InputUser {
+                    user_id: p.id.bare_id().context("invalid user ID")?,
                     access_hash: p.auth.hash(),
-                })
+                }))
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let res = self
             .client
             .invoke(&tl::functions::messages::CreateChat {
@@ -826,7 +830,7 @@ impl Telegram {
                 self.client
                     .invoke(&tl::functions::channels::EditTitle {
                         channel: tl::enums::InputChannel::Channel(tl::types::InputChannel {
-                            channel_id: peer.id.bare_id(),
+                            channel_id: peer.id.bare_id().context("invalid channel ID")?,
                             access_hash: peer.auth.hash(),
                         }),
                         title: title.to_string(),
@@ -837,7 +841,7 @@ impl Telegram {
             grammers_session::types::PeerKind::Chat => {
                 self.client
                     .invoke(&tl::functions::messages::EditChatTitle {
-                        chat_id: peer.id.bare_id(),
+                        chat_id: peer.id.bare_id().context("invalid chat ID")?,
                         title: title.to_string(),
                     })
                     .await
@@ -862,7 +866,8 @@ impl Telegram {
         dir: &std::path::Path,
     ) -> Result<Option<std::path::PathBuf>> {
         std::fs::create_dir_all(dir)?;
-        let cached = dir.join(format!("{}.jpg", peer_ref.id.bot_api_dialog_id()));
+        let peer_id = peer_ref.id.bot_api_dialog_id().context("invalid peer ID")?;
+        let cached = dir.join(format!("{peer_id}.jpg"));
         if cached.exists() {
             return Ok(Some(cached));
         }
@@ -874,7 +879,7 @@ impl Telegram {
         }
 
         let input_user = tl::enums::InputUser::User(tl::types::InputUser {
-            user_id: peer_ref.id.bare_id(),
+            user_id: peer_ref.id.bare_id().context("invalid user ID")?,
             access_hash: peer_ref.auth.hash(),
         });
         let res = self
@@ -943,11 +948,11 @@ impl Telegram {
         peer_ref: &grammers_session::types::PeerRef,
     ) -> Result<ChatDetail> {
         use grammers_session::types::PeerKind;
-        let id = peer_ref.id.bot_api_dialog_id();
+        let id = peer_ref.id.bot_api_dialog_id().context("invalid peer ID")?;
         match peer_ref.id.kind() {
-            PeerKind::User | PeerKind::UserSelf => {
+            PeerKind::User => {
                 let input_user = tl::enums::InputUser::User(tl::types::InputUser {
-                    user_id: peer_ref.id.bare_id(),
+                    user_id: peer_ref.id.bare_id().context("invalid user ID")?,
                     access_hash: peer_ref.auth.hash(),
                 });
                 let mut users = self
@@ -1021,7 +1026,7 @@ impl Telegram {
             }
             PeerKind::Channel => {
                 let input_channel = tl::enums::InputChannel::Channel(tl::types::InputChannel {
-                    channel_id: peer_ref.id.bare_id(),
+                    channel_id: peer_ref.id.bare_id().context("invalid channel ID")?,
                     access_hash: peer_ref.auth.hash(),
                 });
                 // Title + username come off the channel entity; about/count
@@ -1060,7 +1065,9 @@ impl Telegram {
                             Some(cf.about),
                             cf.participants_count.map(|c| c.max(0) as u32),
                         ),
-                        tl::enums::ChatFull::Full(_) => (None, None),
+                        tl::enums::ChatFull::Full(_) | tl::enums::ChatFull::CommunityFull(_) => {
+                            (None, None)
+                        }
                     },
                 };
                 Ok(ChatDetail {
@@ -1075,7 +1082,7 @@ impl Telegram {
                 })
             }
             PeerKind::Chat => {
-                let chat_id = peer_ref.id.bare_id();
+                let chat_id = peer_ref.id.bare_id().context("invalid chat ID")?;
                 let full = self
                     .client
                     .invoke(&tl::functions::messages::GetFullChat { chat_id })
@@ -1149,13 +1156,13 @@ impl Telegram {
             let name = {
                 let n = p.user.full_name();
                 if n.is_empty() {
-                    format!("User {}", p.user.id().bot_api_dialog_id())
+                    format!("User {}", p.user.id().bot_api_dialog_id().context("invalid user ID")?)
                 } else {
                     n
                 }
             };
             out.push(ParticipantRow {
-                id: p.user.id().bot_api_dialog_id(),
+                id: p.user.id().bot_api_dialog_id().context("invalid user ID")?,
                 name,
                 username: p.user.username().map(str::to_string),
                 role,
@@ -1173,7 +1180,7 @@ impl Telegram {
     ) -> Result<()> {
         use grammers_session::types::{PeerAuth, PeerId, PeerRef};
         let user = PeerRef {
-            id: PeerId::user(user_id),
+            id: PeerId::user(user_id).context("invalid user ID")?,
             auth: PeerAuth::default(),
         };
         let _ = self.client.resolve_peer(user).await;
@@ -1368,13 +1375,13 @@ impl Telegram {
             grammers_session::types::PeerKind::Chat => self
                 .client
                 .invoke(&tl::functions::messages::GetChats {
-                    id: vec![peer_ref.id.bare_id()],
+                    id: vec![peer_ref.id.bare_id().context("invalid chat ID")?],
                 })
                 .await
                 .context("fetching chat")?,
             grammers_session::types::PeerKind::Channel => {
                 let input_channel = tl::enums::InputChannel::Channel(tl::types::InputChannel {
-                    channel_id: peer_ref.id.bare_id(),
+                    channel_id: peer_ref.id.bare_id().context("invalid channel ID")?,
                     access_hash: peer_ref.auth.hash(),
                 });
                 self.client
@@ -1390,12 +1397,12 @@ impl Telegram {
         let input_peer = match kind {
             grammers_session::types::PeerKind::Chat => {
                 tl::enums::InputPeer::Chat(tl::types::InputPeerChat {
-                    chat_id: peer_ref.id.bare_id(),
+                    chat_id: peer_ref.id.bare_id().context("invalid chat ID")?,
                 })
             }
             grammers_session::types::PeerKind::Channel => {
                 tl::enums::InputPeer::Channel(tl::types::InputPeerChannel {
-                    channel_id: peer_ref.id.bare_id(),
+                    channel_id: peer_ref.id.bare_id().context("invalid channel ID")?,
                     access_hash: peer_ref.auth.hash(),
                 })
             }
@@ -1448,10 +1455,10 @@ fn created_chat_id(updates: tl::enums::Updates) -> Option<i64> {
     };
     u.chats.into_iter().find_map(|chat| match chat {
         tl::enums::Chat::Chat(c) => {
-            Some(grammers_session::types::PeerId::chat(c.id).bot_api_dialog_id())
+            grammers_session::types::PeerId::chat(c.id)?.bot_api_dialog_id()
         }
         tl::enums::Chat::Channel(c) => {
-            Some(grammers_session::types::PeerId::channel(c.id).bot_api_dialog_id())
+            grammers_session::types::PeerId::channel(c.id)?.bot_api_dialog_id()
         }
         _ => None,
     })
@@ -1561,14 +1568,14 @@ fn message_info(msg: &grammers_client::message::Message) -> MessageInfo {
     // side of the conversation so the name is redundant.
     let is_private = matches!(
         msg.peer_id().kind(),
-        grammers_session::types::PeerKind::User | grammers_session::types::PeerKind::UserSelf
+        grammers_session::types::PeerKind::User
     );
     let sender = msg.sender();
     MessageInfo {
         id: msg.id(),
         text: msg.text().to_string(),
         code: code_entities_of(msg),
-        date: msg.date().timestamp() as i32,
+        date: msg.date().as_second() as i32,
         out: msg.outgoing(),
         media: media_kind(msg.media().as_ref()),
         reactions: reactions_of(msg),
@@ -1583,7 +1590,7 @@ fn message_info(msg: &grammers_client::message::Message) -> MessageInfo {
         sender_id: if is_private {
             None
         } else {
-            msg.sender_id().map(|id| id.bot_api_dialog_id())
+            msg.sender_id().and_then(|id| id.bot_api_dialog_id())
         },
         pinned: msg.pinned(),
     }
@@ -1600,6 +1607,7 @@ pub fn media_kind(media: Option<&Media>) -> Option<MediaKind> {
             })
         }
         Media::Document(doc) => media_kind_of_document(doc),
+        Media::Sticker(sticker) => media_kind_of_document(&sticker.document),
         _ => None,
     }
 }
@@ -1814,7 +1822,7 @@ fn forward_info(header: &tl::enums::MessageFwdHeader) -> Option<ForwardInfo> {
     let chat_id = h
         .from_id
         .as_ref()
-        .map(|peer| grammers_session::types::PeerId::from(peer.clone()).bot_api_dialog_id());
+        .and_then(|peer| grammers_session::types::PeerId::from(peer.clone()).bot_api_dialog_id());
     let name = h.from_name.clone();
     if chat_id.is_none() && name.is_none() {
         return None;

@@ -43,6 +43,9 @@ fn admin_rights(all: bool) -> tl::enums::ChatAdminRights {
         edit_stories: all,
         delete_stories: all,
         manage_direct_messages: all,
+        manage_linked_peers: all,
+        manage_ranks: all,
+        manage_welcome_messages: all,
     })
 }
 
@@ -70,6 +73,9 @@ fn banned_rights(until_date: i32) -> tl::enums::ChatBannedRights {
         send_voices: true,
         send_docs: true,
         send_plain: true,
+        edit_rank: true,
+        manage_linked_peers: true,
+        send_reactions: true,
         until_date,
     })
 }
@@ -94,7 +100,7 @@ impl Telegram {
                 channel: (*channel).into(),
                 user_id: input_user(user_id),
                 admin_rights: admin_rights(true),
-                rank: String::new(),
+                rank: Some(String::new()),
             })
             .await
             .context("promoting to admin")?;
@@ -111,7 +117,7 @@ impl Telegram {
                 channel: (*channel).into(),
                 user_id: input_user(user_id),
                 admin_rights: admin_rights(false),
-                rank: String::new(),
+                rank: Some(String::new()),
             })
             .await
             .context("demoting admin")?;
@@ -144,7 +150,7 @@ impl Telegram {
         // Mirror `kick_participant`: a PeerRef with the ambient authority
         // converts to InputPeer/InputUser carrying the session-cached hash.
         let user = PeerRef {
-            id: PeerId::user(user_id),
+            id: PeerId::user(user_id).context("invalid user ID")?,
             auth: PeerAuth::default(),
         };
         let _ = self.client().resolve_peer(user).await;
@@ -170,6 +176,6 @@ impl Telegram {
             .get_me()
             .await
             .context("resolving own user id")?;
-        Ok(me.id().bot_api_dialog_id())
+        me.id().bot_api_dialog_id().context("invalid own user ID")
     }
 }
