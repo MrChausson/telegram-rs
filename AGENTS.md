@@ -27,31 +27,38 @@ commit per logical change, conventional prefixes (`feat:` `fix:` `perf:`
 
 ## Command reference
 
+**Never compile or test Rust on the controller/device.** Use the `ts-compute`
+CLI from the attached build guide; it uploads the trusted workspace to a
+Tailscale worker and runs Cargo there. It does not support arbitrary remote
+commands or `cargo test`; tests and lints run in CI.
+
 ```bash
-# Run the client (RELEASE. Debug is ~8x slower for rendering — see Perf).
-cargo run --release -p app-iced
-# Demo mode: canned offline backend, no session needed.
-#   --open-first  auto-opens the first chat (demo auto-does it)
-cargo run --release -p app-iced -- --demo
-# Long-history demo chat for scroll perf (420 msgs; TG_BIG_N=N overrides)
-cargo run --release -p app-iced -- --demo --demo-big
-# Build everything
-cargo build --workspace --release
-# Tests (unit tests live next to the code; no integration framework needed)
-cargo test --workspace
-# Perf regression bench (lib harness; measure build/layout/raster vs N msgs)
-cargo bench -p app-iced --bench frame
-# Headless per-frame cost probe with a real fling (scroll changes content/frame)
-PROBE_SCROLL=1 cargo run --release -p app-iced --example composite_probe 420
-# Lint
-cargo clippy --workspace --all-targets
+# Inspect eligible remote workers (no build).
+ts-compute workers --cores 2 --ram 2
+# Native Linux build on the fallback Linux worker.
+ts-compute --host server@100.126.93.29 build . --cores 2 --ram 2
+# Native build using automatic worker selection.
+ts-compute build . --cores 2 --ram 2
+# Release build, also remote.
+ts-compute --host server@100.126.93.29 build . --release --cores 2 --ram 2
 ```
 
+If no worker qualifies, report the rejection; never fall back to local Cargo.
+After a remote Linux build, the returned binary can be run locally for UI QA:
+
+```bash
+target/debug/telegram-rs --demo
+target/debug/telegram-rs --demo --demo-big
+```
+
+The repository's `cargo test --workspace`, `cargo clippy --workspace
+--all-targets`, and release-build checks remain the CI gate, not commands to
+run on the controller.
+
 **Never measure UI speed in a debug build.** Release render is ~3 ms/frame at
-1250×1514; debug is ~25.6 ms/frame (~10 fps) — a debug `cargo run` alone looks
-like a perf bug. Conversely, visual QA (screenshots, layout checks) does NOT
-need a release build: `cargo run -p app-iced -- --demo` in debug is slow but
-perfect for inspection. Release builds are for perf measurement only.
+1250×1514; debug is ~25.6 ms/frame (~10 fps). Visual QA may run the remotely
+built debug binary because it is slow but sufficient for layout inspection.
+Release builds are for perf measurement only.
 
 ## Runtime flags (in `app-iced`)
 
@@ -220,13 +227,10 @@ learned the hard way — do not re-learn them.
   agent that writes UI or docs.
 
 ### Agent workflow discipline (build loop)
-- **Iterate with `cargo check -p <crate>`** (seconds), NOT the full test
-  suite. The full gate runs ONCE before commit:
-  1. `cargo test --workspace`
-  2. `cargo clippy --workspace --all-targets` (must be 0 warnings)
-  3. `cargo build --release -p app-iced`
-  Never run release builds or full tests mid-iteration; never measure perf in
-  a debug build.
+- **Never run `cargo` or `rustc` on the controller.** Iterate with the remote
+  `ts-compute build` command above. Tests and lints run in CI after the branch
+  is pushed; a worker rejection is a result, never a reason to build locally.
+  Never measure UI performance in a debug build.
 - Keep each agent's edits grouped and clearly separated so a human (or lead)
   can merge branches sequentially with minimal conflicts.
 
