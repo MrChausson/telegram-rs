@@ -6,6 +6,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Security
+- Pinned every GitHub Action to an immutable commit, pinned and SHA-256
+  verified `appimagetool`, built release artifacts from the exact release tag,
+  and attached per-platform SHA-256 checksums.
+
 ## [v0.12.0] - 2026-09-10
 
 ### Added
