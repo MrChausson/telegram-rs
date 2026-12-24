@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Upgraded Grammers to the maintained Codeberg repository at Telegram schema
   layer 237, including the new session trait, update stream, and sticker model.
 
+### Performance
+- Cached reply previews with the message layout, removing a whole-history scan
+  for every visible reply on each frame; avoided needless geometry rebuilds,
+  plain-text allocations, and repeated sticker downloads.
+
 ### Security
 - Pinned every GitHub Action to an immutable commit, pinned and SHA-256
   verified `appimagetool`, built release artifacts from the exact release tag,
